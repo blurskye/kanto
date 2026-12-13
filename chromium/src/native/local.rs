@@ -1,0 +1,410 @@
+//! Each GPUI slot holds a Chromium lease until the viewer's GPU lets go.
+//! A slow viewer can pin only a few leases, even across resizes.
+
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, ensure, Result};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, Interest};
+use tokio::net::unix::OwnedWriteHalf;
+use tokio::net::UnixStream;
+use tokio::sync::{mpsc, watch};
+use tokio::time::timeout;
+
+use super::Frame;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_HELD: usize = 4;
+const XRGB: u32 = u32::from_le_bytes(*b"XR24");
+const ARGB: u32 = u32::from_le_bytes(*b"AR24");
+const NV12: u32 = u32::from_le_bytes(*b"NV12");
+const INVALID_MODIFIER: u64 = 0x00ff_ffff_ffff_ffff;
+
+struct Modifiers {
+    xrgb: Vec<u64>,
+    nv12: Vec<u64>,
+}
+
+pub(super) async fn serve(
+    viewer: u64,
+    socket: OwnedFd,
+    mut frames: watch::Receiver<Option<Arc<Frame>>>,
+    output: mpsc::Sender<Vec<u8>>,
+) -> Result<()> {
+    let socket = std::os::unix::net::UnixStream::from(socket);
+    socket.set_nonblocking(true)?;
+    // The daemon holds a duplicate for revocation. Dropping the owned write
+    // half shuts down writes, so GPUI still sees EOF when this task ends.
+    let (read, mut write) = UnixStream::from_std(socket)?.into_split();
+    let mut read = BufReader::new(read);
+    let modifiers = timeout(IO_TIMEOUT, hello(&mut read)).await??;
+    let mut held: [Option<Arc<Frame>>; MAX_HELD] = Default::default();
+    let mut pending = true;
+    let mut confirmed = false;
+    let mut active = false;
+    let mut drawing = false;
+
+    // Both the length + kind and the payload of R are five bytes. Keep
+    // partial reads across watch updates (read_exact isn't cancel safe).
+    let mut bytes = [0; 5];
+    let mut used = 0;
+    let mut releasing = false;
+    loop {
+        if pending {
+            // While all slots are busy leave the newest lease on the watch.
+            // A release must pick up any intervening resize or pause too.
+            let latest = frames.borrow_and_update().clone();
+            match (latest, held.iter().position(Option::is_none)) {
+                (Some(frame), Some(slot)) => {
+                    timeout(IO_TIMEOUT, send(&mut write, &frame, slot as u8, &modifiers)).await??;
+                    held[slot] = Some(frame);
+                    active = true;
+                    pending = false;
+                }
+                (None, _) => {
+                    active = false;
+                    pending = false;
+                }
+                (Some(_), None) => {}
+            }
+        }
+
+        // GPUI confirms only once per connection, including across pauses.
+        // The caller reports the final disconnect even on error.
+        if drawing != (confirmed && active) {
+            drawing = confirmed && active;
+            let mut report = vec![b'Q'];
+            report.extend(viewer.to_le_bytes());
+            report.push(u8::from(drawing));
+            timeout(IO_TIMEOUT, output.send(report)).await??;
+        }
+
+        tokio::select! {
+            _ = output.closed() => return Ok(()),
+            update = frames.changed() => {
+                if update.is_err() {
+                    return Ok(());
+                }
+                pending = true;
+            }
+            result = read.read(&mut bytes[used..]) => {
+                let count = result?;
+                if count == 0 {
+                    return Ok(());
+                }
+                used += count;
+                if used < bytes.len() {
+                    continue;
+                }
+                used = 0;
+                if releasing {
+                    releasing = false;
+                    let [a, b, c, d, slot] = bytes;
+                    let generation = u32::from_le_bytes([a, b, c, d]);
+                    // A resize never frees an older picture or lets its
+                    // eventual release free a picture from the new pool.
+                    if let Some(entry) = held.get_mut(usize::from(slot)) {
+                        entry.take_if(|frame| frame.generation == generation);
+                    }
+                } else {
+                    match bytes {
+                        [1, 0, 0, 0, b'D'] if !confirmed && held.iter().any(Option::is_some) => {
+                            confirmed = true;
+                        }
+                        [6, 0, 0, 0, b'R'] => releasing = true,
+                        _ => bail!("invalid local picture acknowledgement"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn hello(read: &mut (impl AsyncRead + Unpin)) -> Result<Modifiers> {
+    let length = read.read_u32_le().await?;
+    let mut body = read.take(u64::from(length));
+    ensure!(
+        body.read_u8().await? == b'H',
+        "expected a local picture hello"
+    );
+    // Chromium supplies no node ID. GPUI must successfully import the
+    // descriptor on its advertised render node before it can send D.
+    let _node = (body.read_u32_le().await?, body.read_u32_le().await?);
+    let xrgb = layouts(&mut body).await?;
+    // A plain H lists layouts common to both formats. The optional second
+    // list is the intersection of the window's R8 and GR88 layouts.
+    let nv12 = if body.limit() == 0 {
+        xrgb.clone()
+    } else {
+        layouts(&mut body).await?
+    };
+    ensure!(
+        body.limit() == 0 && !(xrgb.is_empty() && nv12.is_empty()),
+        "invalid local picture hello"
+    );
+    Ok(Modifiers { xrgb, nv12 })
+}
+
+async fn layouts(read: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u64>> {
+    let count = read.read_u16_le().await?;
+    ensure!(count <= 256, "too many local picture modifiers");
+    let mut modifiers = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        modifiers.push(read.read_u64_le().await?);
+    }
+    Ok(modifiers)
+}
+
+async fn send(
+    write: &mut OwnedWriteHalf,
+    frame: &Frame,
+    slot: u8,
+    modifiers: &Modifiers,
+) -> Result<()> {
+    let packet = match picture(frame, slot, modifiers) {
+        Ok(packet) => packet,
+        Err(error) => {
+            let reason = error.to_string();
+            let mut refusal = (1 + reason.len() as u32).to_le_bytes().to_vec();
+            refusal.push(b'N');
+            refusal.extend(reason.as_bytes());
+            let _ = write.write_all(&refusal).await;
+            return Err(error);
+        }
+    };
+    let socket = write.as_ref();
+    let sent = socket
+        .async_io(Interest::WRITABLE, || send_fds(socket, &packet, frame))
+        .await?;
+    // SCM_RIGHTS travels with the first byte, even on a short write.
+    write.write_all(&packet[sent..]).await?;
+    Ok(())
+}
+
+fn picture(frame: &Frame, slot: u8, modifiers: &Modifiers) -> Result<Vec<u8>> {
+    // GPUI samples Bgra8Unorm and forces alpha to one. The opaque browser
+    // picture has the same RGB bytes in both of these DRM formats.
+    let (fourcc, layouts) = match (frame.fourcc, frame.planes.len()) {
+        (XRGB | ARGB, 1) => (XRGB, &modifiers.xrgb),
+        (NV12, 2) => (NV12, &modifiers.nv12),
+        _ => bail!("expected a single-plane RGB or two-plane NV12 dmabuf"),
+    };
+    ensure!(
+        frame.modifier != INVALID_MODIFIER && layouts.contains(&frame.modifier),
+        "the window does not support the browser's dmabuf modifier"
+    );
+    let (width, height) = (u16::try_from(frame.width)?, u16::try_from(frame.height)?);
+    ensure!(width != 0 && height != 0, "empty browser dmabuf");
+
+    // A Chromium lease doesn't identify a reusable allocation. Announce the
+    // fd with each picture so that GPUI never samples a stale slot import.
+    let mut packet = Vec::with_capacity(68);
+    packet.extend((22 + 8 * frame.planes.len() as u32).to_le_bytes());
+    packet.push(b'B');
+    packet.extend(frame.generation.to_le_bytes());
+    packet.push(slot);
+    packet.extend(width.to_le_bytes());
+    packet.extend(height.to_le_bytes());
+    packet.extend(fourcc.to_le_bytes());
+    packet.extend(frame.modifier.to_le_bytes());
+    for (index, plane) in frame.planes.iter().enumerate() {
+        let (bytes, rows) = match (fourcc, index) {
+            (NV12, 0) => (frame.width, frame.height),
+            (NV12, _) => (frame.width.div_ceil(2) * 2, frame.height.div_ceil(2)),
+            _ => (frame.width * 4, frame.height),
+        };
+        ensure!(
+            plane.stride >= bytes
+                && plane.size >= u64::from(plane.stride) * u64::from(rows - 1) + u64::from(bytes),
+            "short browser dmabuf plane"
+        );
+        packet.extend(u32::try_from(plane.offset)?.to_le_bytes());
+        packet.extend(plane.stride.to_le_bytes());
+    }
+
+    packet.extend(22u32.to_le_bytes());
+    packet.push(b'F');
+    packet.extend(frame.generation.to_le_bytes());
+    packet.push(slot);
+    packet.extend(frame.captured.to_le_bytes());
+    packet.extend(monotonic_micros()?.to_le_bytes());
+    Ok(packet)
+}
+
+fn monotonic_micros() -> io::Result<u64> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: now is writable for the duration of the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(now.tv_sec as u64 * 1_000_000 + now.tv_nsec as u64 / 1_000)
+}
+
+fn send_fds(socket: &UnixStream, packet: &[u8], frame: &Frame) -> io::Result<usize> {
+    let mut iov = libc::iovec {
+        iov_base: packet.as_ptr().cast_mut().cast(),
+        iov_len: packet.len(),
+    };
+    let mut control = [0usize; 5];
+    let size = (frame.planes.len() * std::mem::size_of::<libc::c_int>()) as u32;
+    // SAFETY: msghdr is plain data. The buffers are live for sendmsg and
+    // control is aligned for cmsghdr and sized for up to two descriptors.
+    let sent = unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = libc::CMSG_SPACE(size) as _;
+        assert!(msg.msg_controllen as usize <= std::mem::size_of_val(&control));
+        let header = libc::CMSG_FIRSTHDR(&msg);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(size) as _;
+        let data = libc::CMSG_DATA(header).cast::<libc::c_int>();
+        for (index, plane) in frame.planes.iter().enumerate() {
+            data.add(index).write(plane.fd.as_raw_fd());
+        }
+        libc::sendmsg(
+            socket.as_raw_fd(),
+            &msg,
+            libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+        )
+    };
+    match sent {
+        -1 => Err(io::Error::last_os_error()),
+        0 => Err(io::ErrorKind::WriteZero.into()),
+        _ => Ok(sent as usize),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{socket, Plane};
+    use super::*;
+    use std::fs::File;
+    use std::io::Read;
+
+    fn nv12(generation: u32) -> Frame {
+        Frame {
+            generation,
+            lease: u64::from(generation),
+            captured: 123,
+            width: 63,
+            height: 33,
+            fourcc: NV12,
+            modifier: 0,
+            planes: vec![
+                Plane {
+                    fd: File::open("/dev/null").unwrap().into(),
+                    stride: 64,
+                    offset: 0,
+                    size: 64 * 33,
+                },
+                Plane {
+                    fd: File::open("/dev/zero").unwrap().into(),
+                    stride: 128,
+                    offset: 4096,
+                    size: 128 * 17,
+                },
+            ],
+            release: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_layouts_and_incomplete_chroma() -> Result<()> {
+        // Only NV12 can use linear; only XRGB can use modifier 7.
+        let mut h = b"\x1d\0\0\0H\xe2\0\0\0\x80\0\0\0\x01\0".to_vec();
+        h.extend(7u64.to_le_bytes());
+        h.extend(1u16.to_le_bytes());
+        h.extend(0u64.to_le_bytes());
+        let modifiers = hello(&mut h.as_slice()).await?;
+        let mut frame = nv12(1);
+        assert!(picture(&frame, 0, &modifiers).is_ok());
+        frame.planes[1].size = 128 * 16 + 63;
+        assert!(picture(&frame, 0, &modifiers).is_err());
+        frame.planes.pop();
+        assert!(picture(&frame, 0, &modifiers).is_err());
+        frame.fourcc = ARGB;
+        frame.planes[0].stride = 256;
+        frame.planes[0].size = 256 * 33;
+        assert!(picture(&frame, 0, &modifiers).is_err());
+        frame.modifier = 7;
+        assert_eq!(&picture(&frame, 0, &modifiers)?[14..18], b"XR24");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plain_hello_delivers_both_fds_and_resize_keeps_gpu_leases() -> Result<()> {
+        timeout(IO_TIMEOUT, async {
+            let (client, server) = UnixStream::pair()?;
+            let (receiver, mut client) = socket::reader(client)?;
+            let server = server.into_std()?;
+            let _daemon = server.try_clone()?;
+            let (release, mut released) = mpsc::channel(4);
+            let frame = |generation| {
+                let mut frame = nv12(generation);
+                frame.release = Some(release.clone());
+                Some(Arc::new(frame))
+            };
+            let (pictures, frames) = watch::channel(frame(1));
+            let (output, mut reports) = mpsc::channel(4);
+            let task = tokio::spawn(serve(42, server.into(), frames, output));
+            client
+                .write_all(b"\x13\0\0\0H\xe2\0\0\0\x80\0\0\0\x01\0")
+                .await?;
+            client.write_u64_le(0).await?;
+
+            let mut packet = [0; 68];
+            let (_, fds) = socket::packet(&receiver, &mut packet[..1]).await?;
+            let mut files = fds.into_iter().map(File::from);
+            assert_eq!(files.next().unwrap().read(&mut [0])?, 0);
+            assert_eq!(files.next().unwrap().read(&mut [0])?, 1);
+            assert!(files.next().is_none());
+            client.read_exact(&mut packet[1..]).await?;
+            assert_eq!(&packet[..5], b"\x26\0\0\0B");
+            assert_eq!(&packet[14..18], b"NV12");
+            assert_eq!(&packet[34..38], &4096u32.to_le_bytes());
+            assert_eq!(&packet[38..42], &128u32.to_le_bytes());
+            assert_eq!(&packet[42..47], b"\x16\0\0\0F");
+            assert_eq!(&packet[5..10], &packet[47..52]);
+            assert_eq!(&packet[52..60], &123u64.to_le_bytes());
+            let old = packet[9];
+            assert!(reports.try_recv().is_err());
+            client.write_all(b"\x01\0\0\0D").await?;
+            let mut report = b"Q*\0\0\0\0\0\0\0\x01".to_vec();
+            assert_eq!(reports.recv().await, Some(report.clone()));
+
+            pictures.send_replace(None);
+            report[9] = 0;
+            assert_eq!(reports.recv().await, Some(report.clone()));
+            client.write_all(b"\x06\0\0\0R\x01\0").await?;
+            pictures.send_replace(frame(2));
+            client.read_exact(&mut packet).await?;
+            report[9] = 1;
+            assert_eq!(reports.recv().await, Some(report));
+            assert!(released.try_recv().is_err());
+            // Finish a stale release for the new slot, then release the old one.
+            client.write_all(&[0, 0, packet[9]]).await?;
+            client.write_all(b"\x06\0\0\0R\x01\0\0\0").await?;
+            client.write_u8(old).await?;
+            assert_eq!(released.recv().await, Some(1));
+            pictures.send_replace(None);
+            assert_eq!(reports.recv().await.unwrap()[9], 0);
+            assert!(released.try_recv().is_err());
+            client.write_all(b"\x06\0\0\0R\x02\0\0\0").await?;
+            client.write_u8(packet[9]).await?;
+            assert_eq!(released.recv().await, Some(2));
+            drop(pictures);
+            task.await??;
+            assert_eq!(client.read(&mut [0]).await?, 0);
+            Ok(())
+        })
+        .await?
+    }
+}
