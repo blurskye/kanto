@@ -1,7 +1,7 @@
 name: Kanto native macOS browser
 on:
   push:
-    branches: [kanto/zc-browser-mac-gpui-261213]
+    branches: [kanto/zc-browser-mac-gpui-261213b]
 permissions:
   contents: read
   actions: read
@@ -47,7 +47,8 @@ jobs:
         run: python -I scripts/tests/browser_parallel_tabs.py "$RUNNER_TEMP/package"
       - name: Native browser controls, Core Audio conversion and stream tests
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p kanto-desktop-native -- chat::browser::
+        run: |
+          cargo test --locked -p kanto-desktop-native -- chat::browser::
       - name: Build the GPUI desktop executable
         if: ${{ !cancelled() }}
         run: cargo build --locked -p kanto-desktop-native
